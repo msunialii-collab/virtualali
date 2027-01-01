@@ -384,27 +384,6 @@ private fun AppIcon(
     )
 }
 
-@Composable
-private fun AppIcon(
-    app: ApplicationInfo,
-    label: String,
-    modifier: Modifier = Modifier.size(56.dp)
-) {
-    val context = LocalContext.current
-    AndroidView(
-        factory = { viewContext ->
-            ImageView(viewContext).apply {
-                scaleType = ImageView.ScaleType.FIT_CENTER
-            }
-        },
-        update = { imageView ->
-            imageView.setImageDrawable(app.loadIcon(context.packageManager))
-            imageView.contentDescription = label
-        },
-        modifier = modifier
-    )
-}
-
 @Suppress("DEPRECATION")
 private fun loadLaunchableApps(packageManager: android.content.pm.PackageManager): List<ApplicationInfo> =
     packageManager.getInstalledApplications(0)
