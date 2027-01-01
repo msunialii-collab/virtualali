@@ -7,7 +7,9 @@ import android.net.Uri
 import android.Manifest
 import android.os.Build
 import android.util.Log
+import android.graphics.drawable.Drawable
 import java.io.File
+import java.util.Locale
 import top.niunaijun.blackbox.BlackBoxCore
 
 object VirtualAppManager {
@@ -23,6 +25,12 @@ object VirtualAppManager {
     data class DesktopSetupResult(
         val launcherReady: Boolean,
         val failedApps: List<String>
+    )
+
+    data class VirtualAppEntry(
+        val packageName: String,
+        val label: String,
+        val icon: Drawable?
     )
 
     fun desktopRuntimePermissions(): Array<String> {
@@ -134,11 +142,47 @@ object VirtualAppManager {
         }
     }
 
-    fun listVirtualApps(): List<ApplicationInfo> = try {
-        BlackBoxCore.get().getInstalledApplications(0, DEFAULT_USER_ID) ?: emptyList()
-    } catch (error: Throwable) {
-        error.printStackTrace()
-        emptyList()
+    @Suppress("DEPRECATION")
+    fun listVirtualApps(context: Context): List<VirtualAppEntry> {
+        val core = BlackBoxCore.get()
+        val packageManager = context.packageManager
+        return (core.getInstalledApplications(0, DEFAULT_USER_ID) ?: emptyList())
+            .asSequence()
+            .filter { app ->
+                if (app.packageName == core.hostPackageName) {
+                    false
+                } else {
+                    runCatching {
+                        BlackBoxCore.getBPackageManager()
+                            .getLaunchIntentForPackage(app.packageName, DEFAULT_USER_ID) != null
+                    }.onFailure { error ->
+                        Log.w(TAG, "Unable to check launch activity for ${app.packageName}", error)
+                    }.getOrDefault(false)
+                }
+            }
+            .map { app ->
+                val archivedApp = runCatching {
+                    packageManager.getPackageArchiveInfo(app.sourceDir, 0)?.applicationInfo
+                }.onFailure { error ->
+                    Log.w(TAG, "Unable to read virtual app metadata for ${app.packageName}", error)
+                }.getOrNull()?.apply {
+                    sourceDir = app.sourceDir
+                    publicSourceDir = app.sourceDir
+                }
+                val label = runCatching {
+                    archivedApp?.loadLabel(packageManager)?.toString()
+                }.onFailure { error ->
+                    Log.w(TAG, "Unable to read virtual app label for ${app.packageName}", error)
+                }.getOrNull()?.takeIf(String::isNotBlank) ?: app.packageName
+                val icon = runCatching {
+                    archivedApp?.loadIcon(packageManager)
+                }.onFailure { error ->
+                    Log.w(TAG, "Unable to read virtual app icon for ${app.packageName}", error)
+                }.getOrNull()
+                VirtualAppEntry(app.packageName, label, icon)
+            }
+            .sortedBy { it.label.lowercase(Locale.ROOT) }
+            .toList()
     }
 
     fun uninstallFromVirtual(packageName: String): Boolean = try {

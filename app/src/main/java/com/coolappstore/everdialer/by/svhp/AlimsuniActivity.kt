@@ -2,7 +2,6 @@ package com.coolappstore.everdialer.by.svhp
 
 import android.content.pm.ApplicationInfo
 import android.Manifest
-import android.os.Bundle
 import android.widget.ImageView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -15,6 +14,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -28,7 +28,10 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -66,12 +69,24 @@ class AlimsuniActivity : ComponentActivity() {
 fun AlimsuniScreen() {
     val context = LocalContext.current
     var status by remember { mutableStateOf("Ready - Virtual Environment") }
-    var virtualApps by remember { mutableStateOf(VirtualAppManager.listVirtualApps()) }
-    var realApps by remember { mutableStateOf(loadLaunchableApps(context.packageManager)) }
-    var gmsInstalled by remember { mutableStateOf(VirtualAppManager.isGmsInstalled()) }
-    var pendingAppAction by remember { mutableStateOf<Pair<ApplicationInfo, Boolean>?>(null) }
+    var virtualApps by remember { mutableStateOf(emptyList<VirtualAppManager.VirtualAppEntry>()) }
+    var realApps by remember {
+        mutableStateOf(emptyList<VirtualAppManager.VirtualAppEntry>())
+    }
+    var gmsInstalled by remember { mutableStateOf(false) }
+    var appListsLoading by remember { mutableStateOf(true) }
+    var pendingAppAction by remember {
+        mutableStateOf<Pair<VirtualAppManager.VirtualAppEntry, Boolean>?>(null)
+    }
     var desktopSetupInProgress by remember { mutableStateOf(false) }
+    var selectedTab by remember { mutableStateOf(0) }
     val scope = rememberCoroutineScope()
+
+    suspend fun refreshVirtualApps() {
+        virtualApps = withContext(Dispatchers.IO) {
+            VirtualAppManager.listVirtualApps(context)
+        }
+    }
 
     fun launchDesktop() {
         if (desktopSetupInProgress) return
@@ -82,10 +97,13 @@ fun AlimsuniScreen() {
                 val setup = withContext(Dispatchers.IO) {
                     VirtualAppManager.prepareDesktop(context)
                 }
-                virtualApps = VirtualAppManager.listVirtualApps()
+                refreshVirtualApps()
                 if (!setup.launcherReady) {
                     status = "Could not install KISS into the virtual environment"
-                } else if (!VirtualAppManager.launchVirtualApp(VirtualAppManager.DESKTOP_LAUNCHER_PACKAGE)) {
+                } else if (!withContext(Dispatchers.IO) {
+                        VirtualAppManager.launchVirtualApp(VirtualAppManager.DESKTOP_LAUNCHER_PACKAGE)
+                    }
+                ) {
                     status = "Could not launch KISS. Check logcat for details."
                 } else if (setup.failedApps.isEmpty()) {
                     status = "Launching the virtual desktop with Orbit Browser and mpv installed"
@@ -99,6 +117,56 @@ fun AlimsuniScreen() {
                 status = "Could not prepare the virtual desktop. Check logcat for details."
             } finally {
                 desktopSetupInProgress = false
+            }
+        }
+    }
+
+    fun runVirtualOperation(
+        progressMessage: String,
+        refreshApps: Boolean = true,
+        refreshGms: Boolean = false,
+        operation: () -> String
+    ) {
+        if (desktopSetupInProgress) return
+        desktopSetupInProgress = true
+        status = progressMessage
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val message = operation()
+                    val apps = if (refreshApps) VirtualAppManager.listVirtualApps(context) else null
+                    val gms = if (refreshGms) VirtualAppManager.isGmsInstalled() else null
+                    Triple(message, apps, gms)
+                }
+                status = result.first
+                result.second?.let { virtualApps = it }
+                result.third?.let { gmsInstalled = it }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                android.util.Log.e("AlimsuniActivity", progressMessage, error)
+                status = "Operation failed. Check logcat for details."
+            } finally {
+                desktopSetupInProgress = false
+            }
+        }
+    }
+
+    fun toggleGms() {
+        val wasInstalled = gmsInstalled
+        runVirtualOperation(
+            if (wasInstalled) "Removing virtual Google services" else "Installing virtual Google services",
+            refreshGms = true
+        ) {
+            val succeeded = if (wasInstalled) {
+                VirtualAppManager.uninstallGms()
+            } else {
+                VirtualAppManager.installGms()
+            }
+            if (succeeded) {
+                if (wasInstalled) "Google services removed" else "Google services enabled"
+            } else {
+                "Google services operation failed"
             }
         }
     }
@@ -119,17 +187,60 @@ fun AlimsuniScreen() {
 
     val apkPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            status = if (VirtualAppManager.installApkIntoVirtual(context, uri)) {
-                virtualApps = VirtualAppManager.listVirtualApps()
-                "APK installed in the virtual environment"
-            } else {
-                "APK install failed - check logcat"
+            runVirtualOperation("Installing APK in the virtual environment") {
+                if (VirtualAppManager.installApkIntoVirtual(context, uri)) {
+                    "APK installed in the virtual environment"
+                } else {
+                    "APK install failed - check logcat"
+                }
             }
         }
     }
 
     LaunchedEffect(Unit) {
-        realApps = realApps.filter { it.packageName != context.packageName }
+        try {
+            val loadedApps = withContext(Dispatchers.IO) {
+                Triple(
+                    VirtualAppManager.listVirtualApps(context),
+                    loadLaunchableApps(context.packageManager)
+                        .asSequence()
+                        .filter { it.packageName != context.packageName }
+                        .map { app ->
+                            val label = runCatching {
+                                app.loadLabel(context.packageManager).toString()
+                            }.onFailure { error ->
+                                android.util.Log.w(
+                                    "AlimsuniActivity",
+                                    "Unable to read host app label for ${app.packageName}",
+                                    error
+                                )
+                            }.getOrNull()?.takeIf(String::isNotBlank) ?: app.packageName
+                            val icon = runCatching {
+                                app.loadIcon(context.packageManager)
+                            }.onFailure { error ->
+                                android.util.Log.w(
+                                    "AlimsuniActivity",
+                                    "Unable to read host app icon for ${app.packageName}",
+                                    error
+                                )
+                            }.getOrNull()
+                            VirtualAppManager.VirtualAppEntry(app.packageName, label, icon)
+                        }
+                        .toList(),
+                    VirtualAppManager.isGmsInstalled()
+                )
+            }
+            virtualApps = loadedApps.first
+            realApps = loadedApps.second
+            gmsInstalled = loadedApps.third
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            android.util.Log.e("AlimsuniActivity", "Unable to load virtual desktop apps", error)
+            status = "Could not load virtual apps. Check logcat for details."
+        } finally {
+            appListsLoading = false
+        }
     }
 
     Column(
@@ -138,191 +249,214 @@ fun AlimsuniScreen() {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("Alimsuni", style = MaterialTheme.typography.headlineMedium)
-        Text("Virtual Environment (NewBlackbox)")
-        HorizontalDivider()
-
-        Button(
-            onClick = {
-                val missingPermissions = VirtualAppManager.desktopRuntimePermissions()
-                    .filter { permission ->
-                        ContextCompat.checkSelfPermission(context, permission) !=
-                            android.content.pm.PackageManager.PERMISSION_GRANTED
-                    }
-                if (missingPermissions.isEmpty()) {
-                    launchDesktop()
-                } else {
-                    desktopPermissionLauncher.launch(missingPermissions.toTypedArray())
-                }
-            },
-            enabled = !desktopSetupInProgress,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(if (desktopSetupInProgress) "Preparing Virtual Desktop..." else "Launch Virtual Desktop")
+        Text("Virtual Desktop", style = MaterialTheme.typography.headlineMedium)
+        Text("Apps shown here are installed and launched inside the virtual environment.")
+        TabRow(selectedTabIndex = selectedTab) {
+            Tab(
+                selected = selectedTab == 0,
+                onClick = { selectedTab = 0 },
+                text = { Text("Desktop (${virtualApps.size})") }
+            )
+            Tab(
+                selected = selectedTab == 1,
+                onClick = { selectedTab = 1 },
+                text = { Text("Clone apps") }
+            )
         }
-
-        Button(
-            onClick = {
-                context.startActivity(android.content.Intent(context, VmSettingsActivity::class.java))
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Virtual Settings")
-        }
-
-        Button(
-            onClick = { apkPicker.launch(arrayOf("application/vnd.android.package-archive")) },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Install APK in virtual space")
-        }
-
-        Button(
-            onClick = {
-                val success = if (gmsInstalled) {
-                    VirtualAppManager.uninstallGms().also { gmsInstalled = false }
-                } else {
-                    VirtualAppManager.installGms().also { gmsInstalled = it }
-                }
-                if (success) {
-                    virtualApps = VirtualAppManager.listVirtualApps()
-                }
-                status = if (success) {
-                    if (gmsInstalled) "GMS environment enabled" else "GMS environment removed"
-                } else {
-                    "GMS environment operation failed"
-                }
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(if (gmsInstalled) "Disable GMS in virtual space" else "Enable GMS in virtual space")
-        }
-
-        Text("Host apps available to clone (${realApps.size})", style = MaterialTheme.typography.titleMedium)
-        LazyVerticalGrid(
-            columns = GridCells.Adaptive(minSize = 128.dp),
-            modifier = Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            items(realApps, key = { it.packageName }) { app ->
-                val label = app.loadLabel(context.packageManager).toString()
-                Surface(
-                    shape = MaterialTheme.shapes.medium,
-                    tonalElevation = 2.dp
+        if (selectedTab == 0) {
+            if (virtualApps.isEmpty()) {
+                Box(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        AppIcon(app, label)
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 2,
-                            minLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Button(
-                            onClick = {
-                                status = if (VirtualAppManager.cloneExistingApp(app.packageName)) {
-                                    virtualApps = VirtualAppManager.listVirtualApps()
-                                    "$label cloned successfully"
-                                } else {
-                                    "Failed to clone $label"
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()
+                    Text(
+                        if (appListsLoading) {
+                            "Loading virtual apps..."
+                        } else {
+                            "No launchable cloned apps yet. Clone an app or install an APK."
+                        },
+                        style = MaterialTheme.typography.bodyLarge
+                    )
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 112.dp),
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(virtualApps, key = { it.packageName }) { app ->
+                        var menuExpanded by remember(app.packageName) { mutableStateOf(false) }
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            tonalElevation = 2.dp
                         ) {
-                            Text("Clone")
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(modifier = Modifier.fillMaxWidth()) {
+                                    AppIcon(app.icon, app.label, Modifier.align(Alignment.Center))
+                                    IconButton(
+                                        onClick = { menuExpanded = true },
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .size(36.dp)
+                                    ) {
+                                        Icon(Icons.Default.MoreVert, contentDescription = "App options")
+                                    }
+                                    DropdownMenu(
+                                        expanded = menuExpanded,
+                                        onDismissRequest = { menuExpanded = false }
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("Clear data") },
+                                            onClick = {
+                                                menuExpanded = false
+                                                pendingAppAction = app to true
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Uninstall") },
+                                            onClick = {
+                                                menuExpanded = false
+                                                pendingAppAction = app to false
+                                            }
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = app.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 2,
+                                    minLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Button(
+                                    onClick = {
+                                        runVirtualOperation("Opening ${app.label}", refreshApps = false) {
+                                            if (VirtualAppManager.launchVirtualApp(app.packageName)) {
+                                                "Opened ${app.label} in the virtual environment"
+                                            } else {
+                                                "Could not open ${app.label}. Check logcat for details."
+                                            }
+                                        }
+                                    },
+                                    enabled = !desktopSetupInProgress,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Open")
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
-
-        Text("Apps in virtual environment: ${virtualApps.size}", style = MaterialTheme.typography.titleMedium)
-        LazyVerticalGrid(
-            columns = GridCells.Adaptive(minSize = 128.dp),
-            modifier = Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            items(virtualApps, key = { it.packageName }) { app ->
-                val label = app.loadLabel(context.packageManager).toString()
-                var menuExpanded by remember(app.packageName) { mutableStateOf(false) }
-                Surface(
-                    shape = MaterialTheme.shapes.medium,
-                    tonalElevation = 2.dp
-                ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+        } else {
+            Text("Host apps available to clone (${realApps.size})", style = MaterialTheme.typography.titleMedium)
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 112.dp),
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(realApps, key = { it.packageName }) { app ->
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        tonalElevation = 2.dp
                     ) {
-                        Box(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             AppIcon(
-                                app,
-                                label,
-                                modifier = Modifier.align(Alignment.Center)
+                                app.icon,
+                                app.label
                             )
-                            IconButton(
-                                onClick = { menuExpanded = true },
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .size(36.dp)
-                            ) {
-                                Icon(Icons.Default.MoreVert, contentDescription = "App options")
-                            }
-                            DropdownMenu(
-                                expanded = menuExpanded,
-                                onDismissRequest = { menuExpanded = false }
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("Clear data") },
-                                    onClick = {
-                                        menuExpanded = false
-                                        pendingAppAction = app to true
+                            Text(
+                                app.label,
+                                maxLines = 2,
+                                minLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Button(
+                                onClick = {
+                                    runVirtualOperation("Cloning ${app.label}") {
+                                        if (VirtualAppManager.cloneExistingApp(app.packageName)) {
+                                            "${app.label} cloned. It will appear on the virtual desktop."
+                                        } else {
+                                            "Could not clone ${app.label}. Check logcat for details."
+                                        }
                                     }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Uninstall") },
-                                    onClick = {
-                                        menuExpanded = false
-                                        pendingAppAction = app to false
-                                    }
-                                )
+                                },
+                                enabled = !desktopSetupInProgress,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Clone")
                             }
-                        }
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 2,
-                            minLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Button(
-                            onClick = {
-                                status = if (VirtualAppManager.launchVirtualApp(app.packageName)) {
-                                    "Launching $label"
-                                } else {
-                                    "Failed to launch $label"
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Open")
                         }
                     }
                 }
             }
         }
-        Text(status)
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = {
+                    val missingPermissions = VirtualAppManager.desktopRuntimePermissions()
+                        .filter { permission ->
+                            ContextCompat.checkSelfPermission(context, permission) !=
+                                android.content.pm.PackageManager.PERMISSION_GRANTED
+                        }
+                    if (missingPermissions.isEmpty()) {
+                        launchDesktop()
+                    } else {
+                        desktopPermissionLauncher.launch(missingPermissions.toTypedArray())
+                    }
+                },
+                enabled = !desktopSetupInProgress,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(if (desktopSetupInProgress) "Preparing..." else "Launch KISS")
+            }
+            Button(
+                onClick = {
+                    apkPicker.launch(arrayOf("application/vnd.android.package-archive"))
+                },
+                enabled = !desktopSetupInProgress,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Install APK")
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = {
+                    context.startActivity(android.content.Intent(context, VmSettingsActivity::class.java))
+                },
+                enabled = !desktopSetupInProgress,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Settings")
+            }
+            OutlinedButton(
+                onClick = {
+                    toggleGms()
+                },
+                enabled = !desktopSetupInProgress,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(if (gmsInstalled) "Disable GMS" else "Enable GMS")
+            }
+        }
+        HorizontalDivider()
+        Text(status, style = MaterialTheme.typography.bodySmall)
     }
 
     pendingAppAction?.let { (app, clearData) ->
-        val label = app.loadLabel(context.packageManager).toString()
+        val label = app.label
         AlertDialog(
             onDismissRequest = { pendingAppAction = null },
             title = { Text(if (clearData) "Clear app data?" else "Uninstall app?") },
@@ -335,20 +469,21 @@ fun AlimsuniScreen() {
             confirmButton = {
                 TextButton(
                     onClick = {
-                        val succeeded = if (clearData) {
-                            VirtualAppManager.clearVirtualAppData(app.packageName)
-                        } else {
-                            VirtualAppManager.uninstallFromVirtual(app.packageName)
-                        }
-                        if (!clearData && succeeded) {
-                            virtualApps = VirtualAppManager.listVirtualApps()
-                        }
-                        status = if (succeeded) {
-                            if (clearData) "Cleared data for $label" else "Uninstalled $label"
-                        } else {
-                            if (clearData) "Could not clear data for $label" else "Could not uninstall $label"
-                        }
                         pendingAppAction = null
+                        runVirtualOperation(
+                            if (clearData) "Clearing $label data" else "Uninstalling $label"
+                        ) {
+                            val succeeded = if (clearData) {
+                                VirtualAppManager.clearVirtualAppData(app.packageName)
+                            } else {
+                                VirtualAppManager.uninstallFromVirtual(app.packageName)
+                            }
+                            if (succeeded) {
+                                if (clearData) "Cleared data for $label" else "Uninstalled $label"
+                            } else {
+                                if (clearData) "Could not clear data for $label" else "Could not uninstall $label"
+                            }
+                        }
                     }
                 ) {
                     Text(if (clearData) "Clear" else "Uninstall")
@@ -365,23 +500,30 @@ fun AlimsuniScreen() {
 
 @Composable
 private fun AppIcon(
-    app: ApplicationInfo,
+    icon: android.graphics.drawable.Drawable?,
     label: String,
     modifier: Modifier = Modifier.size(56.dp)
 ) {
-    val context = LocalContext.current
-    AndroidView(
-        factory = { viewContext ->
-            ImageView(viewContext).apply {
-                scaleType = ImageView.ScaleType.FIT_CENTER
+    if (icon == null) {
+        Surface(modifier = modifier, shape = MaterialTheme.shapes.medium, tonalElevation = 2.dp) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(label.firstOrNull()?.uppercase() ?: "?", style = MaterialTheme.typography.titleLarge)
             }
-        },
-        update = { imageView ->
-            imageView.setImageDrawable(app.loadIcon(context.packageManager))
-            imageView.contentDescription = label
-        },
-        modifier = modifier
-    )
+        }
+    } else {
+        AndroidView(
+            factory = { viewContext ->
+                ImageView(viewContext).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                }
+            },
+            update = { imageView ->
+                imageView.setImageDrawable(icon)
+                imageView.contentDescription = label
+            },
+            modifier = modifier
+        )
+    }
 }
 
 @Suppress("DEPRECATION")
